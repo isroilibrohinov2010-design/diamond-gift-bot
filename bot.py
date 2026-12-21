@@ -37,6 +37,11 @@ BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN") or os.environ.get("BOT_TOKEN") 
 ADMIN_IDS = {
     int(x) for x in os.environ.get("ADMIN_IDS", "").replace(" ", "").split(",") if x.isdigit()
 }
+ADMIN_USERNAMES = {
+    x.strip().lstrip("@").lower()
+    for x in os.environ.get("ADMIN_USERNAMES", "").split(",")
+    if x.strip()
+}
 WELCOME_BONUS = int(os.environ.get("WELCOME_BONUS", "10"))
 DAILY_BONUS = int(os.environ.get("DAILY_BONUS", "10"))
 REFERRAL_BONUS = int(os.environ.get("REFERRAL_BONUS", "25"))
@@ -105,6 +110,9 @@ def init_db() -> None:
                 status TEXT NOT NULL DEFAULT 'pending',
                 created_at INTEGER NOT NULL,
                 processed_at INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS admins (
+                telegram_id INTEGER PRIMARY KEY
             );
             """
         )
@@ -254,8 +262,27 @@ def admin_order_keyboard(order_id: int) -> InlineKeyboardMarkup:
     )
 
 
-def is_admin(tg_id: int) -> bool:
-    return tg_id in ADMIN_IDS
+def remember_admin(tg_id: int) -> None:
+    """Save the chat ID of an admin matched by username, to send order notifications."""
+    with closing(db()) as conn:
+        conn.execute("INSERT OR IGNORE INTO admins(telegram_id) VALUES(?)", (tg_id,))
+        conn.commit()
+
+
+def admin_chat_ids() -> set[int]:
+    with closing(db()) as conn:
+        stored = {row["telegram_id"] for row in conn.execute("SELECT telegram_id FROM admins")}
+    return set(ADMIN_IDS) | stored
+
+
+def is_admin(user) -> bool:
+    """True if the Telegram user is in ADMIN_IDS or ADMIN_USERNAMES."""
+    if user.id in ADMIN_IDS:
+        return True
+    if user.username and user.username.lower() in ADMIN_USERNAMES:
+        remember_admin(user.id)
+        return True
+    return False
 
 
 def human_left(seconds: int) -> str:
@@ -524,8 +551,9 @@ async def order_amount(message: Message, state: FSMContext):
         reply_markup=main_keyboard(),
     )
 
-    if not ADMIN_IDS:
-        log.warning("ADMIN_IDS is empty: order #%s has nobody to process it", order_id)
+    recipients = admin_chat_ids()
+    if not recipients:
+        log.warning("No admins known yet: order #%s has nobody to notify", order_id)
         return
     uname = f"@{message.from_user.username}" if message.from_user.username else "-"
     admin_text = (
@@ -533,7 +561,7 @@ async def order_amount(message: Message, state: FSMContext):
         f"Пользователь: {message.from_user.full_name} ({uname}), ID {message.from_user.id}\n"
         f"🎮 Игра: {game}\n🆔 ID: {player_id}\n💎 Алмазов: {amount}"
     )
-    for admin_id in ADMIN_IDS:
+    for admin_id in recipients:
         try:
             await message.bot.send_message(admin_id, admin_text, reply_markup=admin_order_keyboard(order_id))
         except Exception as exc:
@@ -542,7 +570,7 @@ async def order_amount(message: Message, state: FSMContext):
 
 @dp.callback_query(F.data.startswith(("order_done:", "order_reject:")))
 async def admin_process_order(call: CallbackQuery):
-    if not is_admin(call.from_user.id):
+    if not is_admin(call.from_user):
         await call.answer("Нет доступа.", show_alert=True)
         return
     action, raw_id = call.data.split(":", 1)
@@ -576,7 +604,7 @@ async def admin_process_order(call: CallbackQuery):
 
 @dp.message(Command("admin"))
 async def cmd_admin(message: Message):
-    if not is_admin(message.from_user.id):
+    if not is_admin(message.from_user):
         return
     with closing(db()) as conn:
         users = conn.execute("SELECT COUNT(*) AS c FROM users").fetchone()["c"]
@@ -589,14 +617,16 @@ async def cmd_admin(message: Message):
         "/add <ID> <алмазы> — начислить алмазы\n"
         "/addme <алмазы> — начислить алмазы себе\n"
     )
-    if not ADMIN_IDS:
-        text += "\n⚠️ Переменная ADMIN_IDS не задана. Добавьте свой ID в переменные окружения бота."
+    if not ADMIN_IDS and not ADMIN_USERNAMES:
+        text += "\n⚠️ Переменные ADMIN_IDS и ADMIN_USERNAMES не заданы. Добавьте свой ID или @username в переменные окружения бота."
+    elif not ADMIN_IDS:
+        text += "\nℹ️ Вы админ по username. Ваш ID сохранён: уведомления о заказах будут приходить сюда."
     await message.answer(text)
 
 
 @dp.message(Command("add"))
 async def cmd_add(message: Message, command: CommandObject):
-    if not is_admin(message.from_user.id):
+    if not is_admin(message.from_user):
         return
     parts = (command.args or "").split()
     if len(parts) != 2 or not parts[0].lstrip("-").isdigit() or not parts[1].isdigit():
@@ -618,7 +648,7 @@ async def cmd_add(message: Message, command: CommandObject):
 
 @dp.message(Command("addme"))
 async def cmd_addme(message: Message, command: CommandObject):
-    if not is_admin(message.from_user.id):
+    if not is_admin(message.from_user):
         return
     raw = (command.args or "").strip()
     if not raw.isdigit() or int(raw) <= 0 or not get_user(message.from_user.id):
@@ -636,7 +666,7 @@ async def cmd_addme(message: Message, command: CommandObject):
 
 @dp.message(Command("orders"))
 async def cmd_orders(message: Message):
-    if not is_admin(message.from_user.id):
+    if not is_admin(message.from_user):
         return
     orders = list_pending_orders()
     if not orders:
@@ -684,7 +714,13 @@ async def main() -> None:
     bot = Bot(BOT_TOKEN)
     me = await bot.get_me()
     BOT_USERNAME = me.username or ""
-    log.info("Bot @%s started. Data dir: %s. Admins: %s", BOT_USERNAME, DATA_DIR, sorted(ADMIN_IDS) or "none")
+    log.info(
+        "Bot @%s started. Data dir: %s. Admins: ids=%s usernames=%s",
+        BOT_USERNAME,
+        DATA_DIR,
+        sorted(ADMIN_IDS) or "none",
+        sorted(ADMIN_USERNAMES) or "none",
+    )
     try:
         await dp.start_polling(bot)
     finally:
