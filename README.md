@@ -20,13 +20,14 @@ Telegram-бот на Python (aiogram 3). Пользователь входит �
 | Переменная | Что это | По умолчанию |
 | --- | --- | --- |
 | `TELEGRAM_BOT_TOKEN` | Токен от @BotFather | обязательна |
-| `ADMIN_IDS` | ID администраторов через запятую | пусто |
+| `ADMIN_IDS` | Числовые ID администраторов через запятую | пусто |
+| `ADMIN_USERNAMES` | Username администраторов через запятую, без `@` (например `idealentD`) | пусто |
 | `WELCOME_BONUS` | Алмазы за вход | 10 |
 | `DAILY_BONUS` | Алмазы за бонус дня | 10 |
 | `REFERRAL_BONUS` | Алмазы пригласившему за друга | 25 |
 | `MIN_ORDER` | Минимальный заказ | 50 |
 
-Свой Telegram ID можно узнать у @userinfobot.
+Свой Telegram ID можно узнать у @userinfobot. Если ID нет под рукой, укажите username в `ADMIN_USERNAMES` — этого достаточно.
 
 ## Запуск на FadeHost (бесплатно, 24/7)
 
@@ -39,6 +40,7 @@ Telegram-бот на Python (aiogram 3). Пользователь входит �
    ```
    TELEGRAM_BOT_TOKEN=токен_из_BotFather
    ADMIN_IDS=ваш_telegram_id
+   ADMIN_USERNAMES=idealentD
    ```
 6. Нажмите **Deploy**.
 7. Откройте бота в Telegram и отправьте `/start`.
